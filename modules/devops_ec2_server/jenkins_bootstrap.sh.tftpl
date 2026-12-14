@@ -1,0 +1,106 @@
+
+#!/bin/bash
+set -euo pipefail
+
+# Log all bootstrap output for troubleshooting.
+exec > >(tee -a /var/log/jenkins-bootstrap.log) 2>&1
+
+echo "Starting Jenkins EC2 bootstrap..."
+
+# Terraform supplies the existing EBS volume ID.
+VOLUME_ID="${jenkins_volume_id}"
+EXPECTED_SERIAL="$(echo "$VOLUME_ID" | tr -d '-')"
+DEVICE=""
+
+# Wait for the expected EBS volume to be attached.
+for attempt in $(seq 1 120); do
+  while read -r name serial type; do
+    serial="$(echo "$serial" | tr -d ' -')"
+
+    if [[ "$type" == "disk" && "$serial" == "$EXPECTED_SERIAL" ]]; then
+      DEVICE="/dev/$name"
+      break
+    fi
+  done < <(lsblk -dn -o NAME,SERIAL,TYPE)
+
+  if [[ -n "$DEVICE" ]]; then
+    break
+  fi
+
+  echo "Waiting for EBS volume $VOLUME_ID... ($attempt/120)"
+  sleep 5
+done
+
+# Stop if the expected volume cannot be found.
+if [[ -z "$DEVICE" ]]; then
+  echo "ERROR: EBS volume $VOLUME_ID was not found."
+  exit 1
+fi
+
+echo "Found EBS volume at $DEVICE"
+
+# Never format the existing persistent volume.
+FSTYPE="$(blkid -o value -s TYPE "$DEVICE" || true)"
+
+if [[ "$FSTYPE" != "ext4" ]]; then
+  echo "ERROR: Expected an existing ext4 filesystem; found '$FSTYPE'."
+  exit 1
+fi
+
+# Get the existing filesystem UUID.
+UUID="$(blkid -o value -s UUID "$DEVICE")"
+
+MOUNT_POINT="/mnt/jenkins-data"
+JENKINS_HOME_DIR="$MOUNT_POINT/home"
+
+# Create the mount directory.
+mkdir -p "$MOUNT_POINT"
+
+# Add the persistent mount to fstab only if missing.
+if ! grep -qE "^[[:space:]]*UUID=$UUID[[:space:]]" /etc/fstab; then
+  echo "UUID=$UUID $MOUNT_POINT ext4 defaults,nofail 0 2" >> /etc/fstab
+fi
+
+# Mount the existing EBS volume.
+mount "$MOUNT_POINT"
+
+# Create Jenkins home on the persistent volume.
+mkdir -p "$JENKINS_HOME_DIR"
+
+# Install Java and required tools.
+dnf install -y fontconfig java-21-amazon-corretto wget
+
+# Configure the Jenkins repository.
+wget -O /etc/yum.repos.d/jenkins.repo \
+  https://pkg.jenkins.io/rpm-stable/jenkins.repo
+
+rpm --import https://pkg.jenkins.io/rpm-stable/jenkins.io-2026.key
+
+# Configure Jenkins to use EBS-backed storage.
+# Create the override before installing Jenkins.
+mkdir -p /etc/systemd/system/jenkins.service.d
+
+cat > /etc/systemd/system/jenkins.service.d/override.conf <<'OVERRIDE'
+[Unit]
+RequiresMountsFor=/mnt/jenkins-data/home
+
+[Service]
+Environment="JENKINS_HOME=/mnt/jenkins-data/home"
+OVERRIDE
+
+# Install Jenkins.
+dnf install -y jenkins
+
+# Stop Jenkins before applying the final service configuration.
+systemctl stop jenkins || true
+
+# Set permissions on the Jenkins home directory.
+chown jenkins:jenkins "$JENKINS_HOME_DIR"
+chmod 750 "$JENKINS_HOME_DIR"
+
+# Reload systemd and start Jenkins.
+systemctl daemon-reload
+systemctl enable jenkins
+systemctl start jenkins
+
+echo "Jenkins bootstrap completed."
